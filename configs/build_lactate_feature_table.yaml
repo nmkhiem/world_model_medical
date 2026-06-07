@@ -1,0 +1,7 @@
+lactate_feature_table:
+  action_window_hours: 6.0
+  action_names:
+    - Tricor
+    - Insulin
+    - Lactated Ringers
+    - Propofol
