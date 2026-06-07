@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools==82.0.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "world-model-medical"
+version = "0.1.0"
+description = "Minimal EHR world model reproduction using MIMIC-IV demo and ZenML"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "zenml==0.94.6",
+    "pandas==3.0.3",
+    "numpy==2.4.6",
+    "scipy==1.17.1",
+    "scikit-learn==1.9.0",
+    "pyyaml==6.0.3",
+    "rich==15.0.0",
+    "markdown-it-py==4.2.0",
+    "mdurl==0.1.1",
+    "pydantic==2.12.5",
+    "pydantic-core==2.41.5",
+    "docker==7.1.0",
+    "gitpython==3.1.50",
+    "cloudpickle==3.1.2",
+    "click==8.2.1",
+    "requests==2.34.2",
+    "structlog==26.1.0",
+    "psutil==7.2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff==0.15.16",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pipelines*", "steps*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = []
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
