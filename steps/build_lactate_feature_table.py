@@ -16,7 +16,7 @@ logger = get_logger(__name__)
 @step
 def load_lactate_samples(input_path: str) -> list[dict[str, Any]]:
     path = Path(input_path)
-    rows: list[dict[str, Any]] = []
+    samples: list[dict[str, Any]] = []
 
     # Input is JSONL: one Lactate prediction sample per non-empty line.
     with path.open() as f:
@@ -25,33 +25,215 @@ def load_lactate_samples(input_path: str) -> list[dict[str, Any]]:
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                samples.append(json.loads(line))
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Invalid JSON at line {line_number}: {path}") from exc
 
-    if not rows:
+    if not samples:
         raise ValueError(f"No rows loaded from {path}")
 
-    logger.info("Loaded %s Lactate samples from %s", len(rows), path)
+    logger.info("Loaded %s Lactate samples from %s", len(samples), path)
+    return samples
+
+
+@step
+def validate_lactate_samples(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for sample in samples:
+        required_keys = ["target_time", "history", "target"]
+        for key in required_keys:
+            if key not in sample:
+                raise ValueError(f"Missing required key: {key}")
+
+        if not isinstance(sample["history"], list):
+            raise ValueError("sample['history'] must be a list")
+
+        target = sample["target"]
+        if not isinstance(target, dict) or "value" not in target:
+            raise ValueError("sample['target'] must be a dict with a 'value' field")
+
+        for event in sample["history"]:
+            if not isinstance(event, dict):
+                raise ValueError("Every history item must be a dict")
+            if "time" not in event:
+                raise ValueError("Every history item must contain 'time'")
+            if "labs" not in event:
+                raise ValueError("Every history item must contain 'labs'")
+            if "meds" not in event:
+                raise ValueError("Every history item must contain 'meds'")
+
+    logger.info("Validated %s Lactate samples", len(samples))
+    return samples
+
+
+@step
+def normalize_action_names(action_names: list[str]) -> list[dict[str, str]]:
+    action_specs = []
+    for action_name in action_names:
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", action_name).strip("_")
+        action_specs.append(
+            {
+                "name": action_name,
+                "key": action_name.strip().lower(),
+                "column": f"action_{safe_name}",
+            }
+        )
+
+    logger.info("Normalized %s action names", len(action_specs))
+    return action_specs
+
+
+@step
+def build_base_feature_rows(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = [
+        {
+            "subject_id": sample.get("subject_id"),
+            "hadm_id": sample.get("hadm_id"),
+            "target_time": sample["target_time"],
+            "target_lactate": float(sample["target"]["value"]),
+        }
+        for sample in samples
+    ]
+
+    logger.info("Built %s base feature rows", len(rows))
     return rows
 
 
 @step
-def build_lactate_feature_rows(
-    samples: list[dict[str, Any]],
-    action_window_hours: float,
-    action_names: list[str],
-) -> list[dict[str, Any]]:
-    feature_rows = [
-        _sample_to_feature_row(
-            sample=sample,
-            action_window_hours=action_window_hours,
-            action_names=action_names,
-        )
-        for sample in samples
-    ]
+def extract_lactate_lab_events(samples: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    sample_lactate_events = []
 
-    logger.info("Built %s Lactate feature rows", len(feature_rows))
+    for sample in samples:
+        lactate_events = []
+        for event in sample["history"]:
+            for lab in event.get("labs", []):
+                if not isinstance(lab, dict):
+                    continue
+
+                itemid = str(lab.get("itemid", ""))
+                lab_name = str(lab.get("name", "")).strip().lower()
+                if itemid != LACTATE_ITEMID and lab_name != "lactate":
+                    continue
+
+                value = lab.get("value")
+                if value is not None:
+                    lactate_events.append({"time": event["time"], "value": float(value)})
+
+        sample_lactate_events.append(lactate_events)
+
+    logger.info("Extracted Lactate lab events for %s samples", len(sample_lactate_events))
+    return sample_lactate_events
+
+
+@step
+def build_lactate_history_feature_rows(
+    samples: list[dict[str, Any]],
+    sample_lactate_events: list[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    rows = []
+
+    for sample, lactate_events in zip(samples, sample_lactate_events, strict=True):
+        target_time = datetime.fromisoformat(sample["target_time"])
+        last_event = lactate_events[-1] if lactate_events else None
+
+        if last_event is None:
+            last_lactate = None
+            time_since_last_lactate_hours = None
+        else:
+            last_lactate = last_event["value"]
+            last_lactate_time = datetime.fromisoformat(last_event["time"])
+            time_since_last_lactate_hours = (
+                target_time - last_lactate_time
+            ).total_seconds() / 3600
+
+        rows.append(
+            {
+                "last_lactate": last_lactate,
+                "time_since_last_lactate_hours": time_since_last_lactate_hours,
+                "num_lactate_history": len(lactate_events),
+            }
+        )
+
+    logger.info("Built %s Lactate history feature rows", len(rows))
+    return rows
+
+
+@step
+def extract_medication_events(samples: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    sample_medication_events = []
+
+    for sample in samples:
+        medication_events = []
+        for event in sample["history"]:
+            med_names = []
+            for med in event.get("meds", []):
+                if isinstance(med, str):
+                    med_names.append(med.strip().lower())
+                elif isinstance(med, dict):
+                    for key in ("drug", "name", "med", "label"):
+                        value = med.get(key)
+                        if value:
+                            med_names.append(str(value).strip().lower())
+                            break
+
+            medication_events.append({"time": event["time"], "med_names": med_names})
+
+        sample_medication_events.append(medication_events)
+
+    logger.info("Extracted medication events for %s samples", len(sample_medication_events))
+    return sample_medication_events
+
+
+@step
+def build_action_feature_rows(
+    samples: list[dict[str, Any]],
+    sample_medication_events: list[list[dict[str, Any]]],
+    action_window_hours: float,
+    action_specs: list[dict[str, str]],
+) -> list[dict[str, int]]:
+    rows = []
+
+    for sample, medication_events in zip(samples, sample_medication_events, strict=True):
+        target_time = datetime.fromisoformat(sample["target_time"])
+        window_start = target_time - timedelta(hours=action_window_hours)
+        flags = {action_spec["column"]: 0 for action_spec in action_specs}
+
+        for event in medication_events:
+            event_time = datetime.fromisoformat(event["time"])
+            if not (window_start <= event_time < target_time):
+                continue
+
+            for action_spec in action_specs:
+                if any(action_spec["key"] in med_name for med_name in event["med_names"]):
+                    flags[action_spec["column"]] = 1
+
+        rows.append(flags)
+
+    logger.info("Built %s action feature rows", len(rows))
+    return rows
+
+
+@step
+def merge_lactate_feature_rows(
+    base_rows: list[dict[str, Any]],
+    lactate_rows: list[dict[str, Any]],
+    action_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if len(base_rows) != len(lactate_rows) or len(base_rows) != len(action_rows):
+        raise ValueError("Base, Lactate, and action rows must have the same length.")
+
+    feature_rows = []
+    for base_row, lactate_row, action_row in zip(
+        base_rows,
+        lactate_rows,
+        action_rows,
+        strict=True,
+    ):
+        row = dict(base_row)
+        row.update(lactate_row)
+        row.update(action_row)
+        feature_rows.append(row)
+
+    logger.info("Merged %s Lactate feature rows", len(feature_rows))
     return feature_rows
 
 
@@ -76,9 +258,9 @@ def save_lactate_feature_table(feature_rows: list[dict[str, Any]], output_path: 
 @step
 def summarize_lactate_feature_table(
     feature_rows: list[dict[str, Any]],
-    action_names: list[str],
+    action_specs: list[dict[str, str]],
 ) -> dict[str, Any]:
-    action_columns = [_action_column_name(name) for name in action_names]
+    action_columns = [action_spec["column"] for action_spec in action_specs]
     summary = {
         "n_rows": len(feature_rows),
         "missing_last_lactate": sum(
@@ -93,148 +275,3 @@ def summarize_lactate_feature_table(
     logger.info("Feature rows: %s", summary["n_rows"])
     logger.info("Missing last_lactate: %s", summary["missing_last_lactate"])
     return summary
-
-
-def _sample_to_feature_row(
-    sample: dict[str, Any],
-    action_window_hours: float,
-    action_names: list[str],
-) -> dict[str, Any]:
-    _validate_sample_contract(sample)
-
-    target_time = _parse_time(sample["target_time"])
-    history = sample["history"]
-
-    last_lactate, last_lactate_time, num_lactate_history = _extract_lactate_history(
-        history=history,
-    )
-    action_flags = _extract_action_flags(
-        history=history,
-        target_time=target_time,
-        action_window_hours=action_window_hours,
-        action_names=action_names,
-    )
-
-    if last_lactate_time is None:
-        time_since_last_lactate_hours = None
-    else:
-        time_since_last_lactate_hours = (
-            target_time - last_lactate_time
-        ).total_seconds() / 3600
-
-    row: dict[str, Any] = {
-        "subject_id": sample.get("subject_id"),
-        "hadm_id": sample.get("hadm_id"),
-        "target_time": sample["target_time"],
-        "last_lactate": last_lactate,
-        "time_since_last_lactate_hours": time_since_last_lactate_hours,
-        "num_lactate_history": num_lactate_history,
-    }
-    row.update(action_flags)
-    row["target_lactate"] = float(sample["target"]["value"])
-    return row
-
-
-def _validate_sample_contract(sample: dict[str, Any]) -> None:
-    required_keys = ["target_time", "history", "target"]
-    for key in required_keys:
-        if key not in sample:
-            raise ValueError(f"Missing required key: {key}")
-
-    if not isinstance(sample["history"], list):
-        raise ValueError("sample['history'] must be a list")
-
-    target = sample["target"]
-    if not isinstance(target, dict) or "value" not in target:
-        raise ValueError("sample['target'] must be a dict with a 'value' field")
-
-    for event in sample["history"]:
-        if not isinstance(event, dict):
-            raise ValueError("Every history item must be a dict")
-        if "time" not in event:
-            raise ValueError("Every history item must contain 'time'")
-        if "labs" not in event:
-            raise ValueError("Every history item must contain 'labs'")
-        if "meds" not in event:
-            raise ValueError("Every history item must contain 'meds'")
-
-
-def _extract_lactate_history(
-    history: list[dict[str, Any]],
-) -> tuple[float | None, datetime | None, int]:
-    last_lactate: float | None = None
-    last_lactate_time: datetime | None = None
-    num_lactate_history = 0
-
-    for event in history:
-        event_time = _parse_time(event["time"])
-        for lab in event.get("labs", []):
-            if not _is_lactate_lab(lab):
-                continue
-            value = lab.get("value")
-            if value is None:
-                continue
-            last_lactate = float(value)
-            last_lactate_time = event_time
-            num_lactate_history += 1
-
-    return last_lactate, last_lactate_time, num_lactate_history
-
-
-def _extract_action_flags(
-    history: list[dict[str, Any]],
-    target_time: datetime,
-    action_window_hours: float,
-    action_names: list[str],
-) -> dict[str, int]:
-    window_start = target_time - timedelta(hours=action_window_hours)
-    flags = {_action_column_name(name): 0 for name in action_names}
-
-    for event in history:
-        event_time = _parse_time(event["time"])
-        if not (window_start <= event_time < target_time):
-            continue
-
-        med_names = [_normalize_text(name) for name in _extract_med_names(event)]
-        for action_name in action_names:
-            action_key = _normalize_text(action_name)
-            if any(action_key in med_name for med_name in med_names):
-                flags[_action_column_name(action_name)] = 1
-
-    return flags
-
-
-def _extract_med_names(event: dict[str, Any]) -> list[str]:
-    med_names: list[str] = []
-    for med in event.get("meds", []):
-        if isinstance(med, str):
-            med_names.append(med)
-        elif isinstance(med, dict):
-            for key in ("drug", "name", "med", "label"):
-                value = med.get(key)
-                if value:
-                    med_names.append(str(value))
-                    break
-    return med_names
-
-
-def _is_lactate_lab(lab: Any) -> bool:
-    if not isinstance(lab, dict):
-        return False
-
-    itemid = str(lab.get("itemid", ""))
-    name = _normalize_text(str(lab.get("name", "")))
-    return itemid == LACTATE_ITEMID or name == "lactate"
-
-
-def _action_column_name(action_name: str) -> str:
-    safe_name = re.sub(r"[^A-Za-z0-9]+", "_", action_name).strip("_")
-    return f"action_{safe_name}"
-
-
-def _normalize_text(value: str) -> str:
-    return value.strip().lower()
-
-
-def _parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value)
