@@ -55,6 +55,8 @@ def evaluate_last_lactate_baseline(
         "used_last_lactate": used_last_lactate,
         "used_fallback": used_fallback,
         "last_lactate_coverage": used_last_lactate / len(test_rows),
+        "threshold_metrics": _threshold_metrics(y_true, y_pred),
+        "target_bin_metrics": _target_bin_metrics(y_true, y_pred),
     }
 
     logger.info("MAE: %.4f", metrics["mae"])
@@ -99,3 +101,92 @@ def _mae(y_true: list[float], y_pred: list[float]) -> float:
 
 def _rmse(y_true: list[float], y_pred: list[float]) -> float:
     return (sum((a - b) ** 2 for a, b in zip(y_true, y_pred, strict=True)) / len(y_true)) ** 0.5
+
+
+def _threshold_metrics(y_true: list[float], y_pred: list[float]) -> dict[str, dict[str, Any]]:
+    # Clinical cutoffs for elevated and severe lactate.
+    return {
+        "lactate_ge_2_0": _single_threshold_metrics(y_true, y_pred, threshold=2.0),
+        "lactate_ge_4_0": _single_threshold_metrics(y_true, y_pred, threshold=4.0),
+    }
+
+
+def _single_threshold_metrics(
+    y_true: list[float],
+    y_pred: list[float],
+    threshold: float,
+) -> dict[str, float | int | None]:
+    tp = fp = tn = fn = 0
+
+    for true_value, pred_value in zip(y_true, y_pred, strict=True):
+        true_positive = true_value >= threshold
+        predicted_positive = pred_value >= threshold
+
+        if true_positive and predicted_positive:
+            tp += 1
+        elif predicted_positive:
+            fp += 1
+        elif true_positive:
+            fn += 1
+        else:
+            tn += 1
+
+    precision = _safe_divide(tp, tp + fp)
+    recall = _safe_divide(tp, tp + fn)
+    return {
+        "threshold": threshold,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "precision": precision,
+        "recall": recall,
+        "f1": _f1(precision, recall),
+        "false_negative_rate": _safe_divide(fn, tp + fn),
+        "support_positive": tp + fn,
+        "support_negative": tn + fp,
+    }
+
+
+def _target_bin_metrics(y_true: list[float], y_pred: list[float]) -> dict[str, dict[str, Any]]:
+    # Group regression error by the true lactate severity band.
+    bins = {
+        "target_lt_2_0": [],
+        "target_2_0_to_lt_4_0": [],
+        "target_ge_4_0": [],
+    }
+
+    for true_value, pred_value in zip(y_true, y_pred, strict=True):
+        error = pred_value - true_value
+        if true_value < 2.0:
+            bins["target_lt_2_0"].append(error)
+        elif true_value < 4.0:
+            bins["target_2_0_to_lt_4_0"].append(error)
+        else:
+            bins["target_ge_4_0"].append(error)
+
+    return {name: _error_metrics(errors) for name, errors in bins.items()}
+
+
+def _error_metrics(errors: list[float]) -> dict[str, float | int | None]:
+    if not errors:
+        return {"n": 0, "mae": None, "rmse": None, "mean_error": None}
+
+    return {
+        "n": len(errors),
+        "mae": sum(abs(error) for error in errors) / len(errors),
+        "rmse": (sum(error**2 for error in errors) / len(errors)) ** 0.5,
+        "mean_error": sum(errors) / len(errors),
+    }
+
+
+def _safe_divide(numerator: float, denominator: float) -> float | None:
+    if denominator == 0:
+        return None
+    return numerator / denominator
+
+
+def _f1(precision: float | None, recall: float | None) -> float | None:
+    if precision is None or recall is None or precision + recall == 0:
+        return None
+    return 2 * precision * recall / (precision + recall)

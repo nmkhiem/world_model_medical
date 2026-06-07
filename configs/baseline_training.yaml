@@ -1,3 +1,2 @@
 baseline_training:
-  test_ratio: 0.2
   seed: 42

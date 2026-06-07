@@ -24,24 +24,18 @@ def _read_config_file(config_path: Path) -> dict[str, Any]:
     return data
 
 
-def load_config(config_path: Path) -> tuple[float, int]:
+def load_config(config_path: Path) -> int:
     raw_config = _read_config_file(config_path)
     config_data = raw_config.get("baseline_training", raw_config)
     if not isinstance(config_data, dict):
         raise click.ClickException("baseline_training config must contain a mapping/object.")
 
-    required_keys = {"test_ratio", "seed"}
+    required_keys = {"seed"}
     missing_keys = sorted(required_keys - set(config_data))
     if missing_keys:
         raise click.ClickException(f"Missing required config keys: {', '.join(missing_keys)}")
 
-    test_ratio = float(config_data["test_ratio"])
-    seed = int(config_data["seed"])
-
-    if not 0 < test_ratio < 1:
-        raise click.ClickException("test_ratio must be greater than 0 and less than 1.")
-
-    return test_ratio, seed
+    return int(config_data["seed"])
 
 
 @click.command()
@@ -64,11 +58,21 @@ def load_config(config_path: Path) -> tuple[float, int]:
     required=True,
     help="Path to the output metrics JSON file.",
 )
-def main(config_path: Path, input_path: Path, output_path: Path) -> None:
-    test_ratio, seed = load_config(config_path.resolve())
+@click.option(
+    "--test-ratio",
+    type=float,
+    required=True,
+    help="Ratio of admissions to use as the test set.",
+)
+def main(config_path: Path, input_path: Path, output_path: Path, test_ratio: float) -> None:
+    if not 0 < test_ratio < 1:
+        raise click.ClickException("test_ratio must be greater than 0 and less than 1.")
+
+    seed = load_config(config_path.resolve())
     logger.info("Loaded baseline training config from %s", config_path)
     logger.info("Input path: %s", input_path)
     logger.info("Output path: %s", output_path)
+    logger.info("Test ratio: %s", test_ratio)
 
     baseline_training_pipeline(
         input_path=str(input_path),

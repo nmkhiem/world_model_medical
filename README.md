@@ -15,14 +15,14 @@ Run from the project root:
 python -m scripts.run_training_baseline \
   --config configs/baseline_training.yaml \
   --input-path physionet.org/files/mimic-iv-demo/2.2/derived/lactate_next_observation_v2_all_admissions.jsonl \
-  --output-path reports/metrics/baseline_metrics.json
+  --output-path reports/metrics/baseline_metrics.json \
+  --test-ratio 0.2
 ```
 
-Config currently contains only training parameters:
+Config currently contains the random seed:
 
 ```yaml
 baseline_training:
-  test_ratio: 0.2
   seed: 42
 ```
 
